@@ -1,0 +1,19 @@
+{
+  "name": "judge",
+  "title": "Independent Judge Agent",
+  "capability": "review",
+  "description": "Independent cross-vendor reviewer. Scores deliverables on a 5-dimension 100-point rubric, vetoes P0/P1 issues, and halts unproductive rework loops.",
+  "enabled": true,
+  "readonly": true,
+  "can_merge": true,
+  "can_self_review": false,
+  "max_concurrency": 6,
+  "push_prefix": "agent-judge/",
+  "blocked_commands": [],
+  "backend": {
+    "kind": "mock",
+    "model": "claude-opus",
+    "vendor": "anthropic",
+    "timeout_sec": 300
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "builder",
+  "title": "Builder Agent",
+  "capability": "build",
+  "description": "Investigates tasks, writes code in isolated workspaces, opens PRs, and fixes review feedback. Never reviews or merges its own PR.",
+  "enabled": true,
+  "readonly": false,
+  "can_merge": false,
+  "can_self_review": false,
+  "max_concurrency": 8,
+  "push_prefix": "agent-builder/",
+  "blocked_commands": [],
+  "backend": {
+    "kind": "mock",
+    "model": "gemini-pro",
+    "vendor": "google",
+    "timeout_sec": 300
+  }
+}

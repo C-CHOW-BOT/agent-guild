@@ -1,0 +1,19 @@
+{
+  "name": "scout",
+  "title": "Read-Only Scout Agent",
+  "capability": "audit",
+  "description": "Read-only patrol, researcher, and pre-review auditor. Inspects deliverables and emits structured guild-gap markers without modifying files.",
+  "enabled": true,
+  "readonly": true,
+  "can_merge": false,
+  "can_self_review": false,
+  "max_concurrency": 4,
+  "push_prefix": "__scout-readonly-no-push__/",
+  "blocked_commands": ["rm", "mv", "tee", "chmod", "chown", "dd", "truncate"],
+  "backend": {
+    "kind": "mock",
+    "model": "gemini-flash",
+    "vendor": "google",
+    "timeout_sec": 240
+  }
+}

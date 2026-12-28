@@ -1,0 +1,19 @@
+{
+  "name": "planner",
+  "title": "Planner Agent",
+  "capability": "plan",
+  "description": "Optional 4th agent role: breaks ambiguous requests into acceptance criteria and execution steps before Builder starts.",
+  "enabled": true,
+  "readonly": true,
+  "can_merge": false,
+  "can_self_review": false,
+  "max_concurrency": 4,
+  "push_prefix": "__planner-readonly__/",
+  "blocked_commands": ["rm", "mv", "tee"],
+  "backend": {
+    "kind": "mock",
+    "model": "gpt-4o",
+    "vendor": "openai",
+    "timeout_sec": 180
+  }
+}

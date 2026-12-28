@@ -1,0 +1,23 @@
+{
+  "name": "my-engineering-guild",
+  "pipeline": ["planner", "builder", "scout", "judge"],
+  "pass_threshold": 85,
+  "p2_pass_threshold": 80,
+  "min_critical_dim": 15,
+  "max_rounds_safety_cap": 10,
+  "require_cross_vendor_warning": true,
+  "memory_max_lines": 250,
+  "playbook_max_rules": 40,
+  "allowed_actors": ["your-github-username"],
+  "role_overrides": {
+    "builder": {
+      "backend": { "kind": "gemini", "model": "gemini-2.5-pro", "vendor": "google" }
+    },
+    "scout": {
+      "backend": { "kind": "codex", "model": "o4-mini", "vendor": "openai" }
+    },
+    "judge": {
+      "backend": { "kind": "claude", "model": "claude-opus-4-1", "vendor": "anthropic" }
+    }
+  }
+}

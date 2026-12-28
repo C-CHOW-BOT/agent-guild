@@ -1,0 +1,10 @@
+PATH=/usr/local/bin:/usr/bin:/bin
+
+# Keep the local console alive (respects .manual-stop)
+*/10 * * * * flock -n /tmp/guild-keepalive.lock /path/to/agent-guild/scripts/keepalive.sh /path/to/.guild 8780
+
+# Poll GitHub comments for actionable @mentions every 2 minutes
+*/2 * * * * flock -n /tmp/guild-gh-poll.lock agent-guild github-poll --workspace /path/to/.guild --repo owner/repo --bot-login my-guild-bot --run
+
+# Nightly co-evolution dreaming & memory calibration at 02:00
+0 2 * * * flock -n /tmp/guild-dream.lock agent-guild dream --workspace /path/to/.guild >> /path/to/.guild/state/dream.log 2>&1
