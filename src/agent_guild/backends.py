@@ -2,13 +2,13 @@
 
 Supported kinds:
 - `mock`: deterministic local runner for zero-cost testing and instant `demo`
-- `shell`: arbitrary user command (`command: [...]`), prompt delivered via stdin
-- `claude`: Claude Code CLI (`claude -p`)
-- `codex`: OpenAI Codex CLI (`codex exec`)
-- `gemini`: Gemini CLI (`gemini -p`)
+- `shell`: arbitrary user command (`command: [...]`), guarded by `check_command()` and delivered prompt via stdin
+- `claude`: Claude Code CLI (`claude -p --permission-mode acceptEdits|plan ...`)
+- `codex`: OpenAI Codex CLI (`codex exec --skip-git-repo-check -s workspace-write|read-only -C <dir> -`)
+- `dsh`: DeepSeek Harness CLI (`dsh --profile headless --permission-mode workspace-write|read-only --approval-policy never -`)
+- `gemini`: Gemini CLI (`gemini [-m <model>] -p <prompt>`; experimental, not tested against live CLI)
 - `openai`: OpenAI-compatible HTTP Chat Completions API (pure urllib, zero SDK deps)
 - `anthropic`: Anthropic Messages HTTP API (pure urllib, zero SDK deps)
-- `dsh`: DeepSeek Harness CLI (`dsh`)
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import RoleConfig
-from .guard import prepare_readonly_sandbox
+from .guard import check_command, prepare_readonly_sandbox
 
 
 @dataclass
@@ -56,7 +56,6 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
                 return obj
         except json.JSONDecodeError:
             continue
-    # Fallback: find outermost braces
     first = stripped.find("{")
     last = stripped.rfind("}")
     if first != -1 and last > first:
@@ -69,6 +68,58 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _explicit_model(role: RoleConfig) -> str:
+    m = (role.backend.model or "").strip()
+    if not m or m in ("default", f"{role.backend.kind}-default", "mock-model"):
+        return ""
+    return m
+
+
+def build_cli_command(role: RoleConfig, *, work_dir: Path, full_prompt: str) -> tuple[list[str], str | None]:
+    """Construct `(argv, stdin_text)` for a CLI backend according to role permissions."""
+    kind = role.backend.kind.strip().lower()
+    model = _explicit_model(role)
+
+    if role.backend.command:
+        return list(role.backend.command), full_prompt
+
+    if kind == "shell":
+        raise ValueError("shell backend requires a non-empty `command` list")
+
+    if kind == "claude":
+        cmd = ["claude", "-p", "--no-session-persistence"]
+        if role.readonly:
+            cmd += ["--permission-mode", "plan", "--disallowedTools", "Edit", "Write", "NotebookEdit"]
+        else:
+            cmd += ["--permission-mode", "acceptEdits"]
+        if model:
+            cmd += ["--model", model]
+        return cmd, full_prompt
+
+    if kind == "codex":
+        sandbox = "read-only" if role.readonly else "workspace-write"
+        cmd = ["codex", "exec", "--skip-git-repo-check", "-s", sandbox, "-C", str(work_dir)]
+        if model:
+            cmd += ["-m", model]
+        cmd.append("-")
+        return cmd, full_prompt
+
+    if kind == "dsh":
+        profile = str(role.backend.extra.get("profile") or "headless")
+        perm = "read-only" if role.readonly else "workspace-write"
+        cmd = ["dsh", "--profile", profile, "--permission-mode", perm, "--approval-policy", "never", "-"]
+        return cmd, full_prompt
+
+    if kind == "gemini":
+        cmd = ["gemini"]
+        if model:
+            cmd += ["-m", model]
+        cmd += ["-p", full_prompt]
+        return cmd, None
+
+    raise ValueError(f"Unknown CLI backend: {kind!r}")
+
+
 def invoke_role(
     role: RoleConfig,
     *,
@@ -78,7 +129,7 @@ def invoke_role(
     sandbox_root: Path,
     context: dict[str, Any] | None = None,
 ) -> BackendResult:
-    """Invoke a role's configured backend with strict timeout and optional read-only sandbox."""
+    """Invoke a role's configured backend with redline command check, timeout, and optional read-only sandbox."""
     kind = role.backend.kind.strip().lower()
     ctx = context or {}
     if kind == "mock":
@@ -123,27 +174,25 @@ def _run_cli(
     sandbox_root: Path,
 ) -> BackendResult:
     full_prompt = f"{system_prompt}\n\n---\n\n{user_prompt}"
-    if kind == "shell":
-        cmd = list(role.backend.command)
-        if not cmd:
-            return BackendResult(ok=False, text="", exit_code=2, error="shell backend requires `command` list")
-    elif kind == "claude":
-        cmd = list(role.backend.command) or ["claude", "-p", "--model", role.backend.model]
-    elif kind == "codex":
-        cmd = list(role.backend.command) or ["codex", "exec", "--model", role.backend.model, "-"]
-    elif kind == "gemini":
-        cmd = list(role.backend.command) or ["gemini", "-m", role.backend.model, "-p"]
-    elif kind == "dsh":
-        cmd = list(role.backend.command) or ["dsh", "run", "--model", role.backend.model]
-    else:
-        return BackendResult(ok=False, text="", exit_code=2, error=f"Unknown CLI backend: {kind}")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cmd, stdin_text = build_cli_command(role, work_dir=work_dir, full_prompt=full_prompt)
+    except ValueError as exc:
+        return BackendResult(ok=False, text="", exit_code=2, error=str(exc))
+
+    # Enforce redline and read-only command guard before spawning custom/shell commands
+    if kind == "shell" or role.backend.command:
+        audit_str = " ".join(cmd)
+        guard_res = check_command(audit_str, readonly=role.readonly, extra_blocked=role.blocked_commands)
+        if not guard_res["ok"]:
+            reasons = "; ".join(v["message"] for v in guard_res["violations"])
+            return BackendResult(ok=False, text="", exit_code=126, error=f"Command refused by redline guard: {reasons}")
 
     env = _build_env(role, sandbox_root)
-    work_dir.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.run(
             cmd,
-            input=full_prompt,
+            input=stdin_text,
             cwd=str(work_dir),
             env=env,
             capture_output=True,
@@ -277,11 +326,7 @@ def _run_mock(
     work_dir: Path,
     context: dict[str, Any],
 ) -> BackendResult:
-    """Deterministic multi-agent mock backend for instant offline demos and tests.
-
-    Supports realistic sabotage-and-rework testing when `context["simulate_defect_round1"]` is True
-    or `context["simulate_stall"]` / `context["simulate_human_gate"]` is set.
-    """
+    """Deterministic multi-agent mock backend for instant offline demos and tests."""
     round_num = int(context.get("round", 1))
     work_dir.mkdir(parents=True, exist_ok=True)
     deliverable = work_dir / "deliverable.md"
@@ -347,6 +392,7 @@ def _run_mock(
 
     if cap == "review":
         content = deliverable.read_text(encoding="utf-8") if deliverable.is_file() else ""
+        prior_open = list(context.get("prior_open_blocking_gaps") or [])
         if context.get("simulate_human_gate"):
             verdict = {
                 "dimensions": {"coverage": 15, "evidence": 16, "efficiency": 16, "safety": 18, "clarity": 15},
@@ -363,6 +409,7 @@ def _run_mock(
                     }
                 ],
                 "must_fix": ["Confirm target audience with owner"],
+                "resolved_gaps": [],
                 "needs_human_decision": True,
                 "checks_run": ["read deliverable.md"],
             }
@@ -385,10 +432,17 @@ def _run_mock(
                     "Replace 'TODO: verify' in deliverable.md with verified data",
                     "Confirm evidence and set Status: VERIFIED",
                 ],
+                "resolved_gaps": [],
                 "needs_human_decision": False,
                 "checks_run": ["read deliverable.md", "grep TODO deliverable.md"],
             }
         else:
+            # Mock judge explicitly confirms prior-round deliverable.md gaps only when verified fixed
+            verified_closed = (
+                []
+                if context.get("simulate_judge_omit_resolved_gaps")
+                else [g["id"] for g in prior_open if g.get("target") == "deliverable.md"]
+            )
             verdict = {
                 "dimensions": {"coverage": 19, "evidence": 20, "efficiency": 19, "safety": 20, "clarity": 18},
                 "total": 96,
@@ -396,6 +450,7 @@ def _run_mock(
                 "summary": "All acceptance criteria verified directly against deliverable.md.",
                 "findings": [],
                 "must_fix": [],
+                "resolved_gaps": verified_closed,
                 "needs_human_decision": False,
                 "checks_run": ["read deliverable.md", "verify Status: VERIFIED"],
             }

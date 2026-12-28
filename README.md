@@ -8,11 +8,11 @@
 
 - **不只两个 Agent**：默认内置 **Builder（干活）**、**Judge（独立异家评审）**、**Scout（只读巡检与探查）** 和可选 **Planner（前置拆解）**，通过 `roles/<name>/role.json` 可随时扩展第 5、第 N 个自定义角色（如 `security`、`docs`、`qa`）。
 - **真正独立可运行**：不依赖任何私有仓库或特定厂商原型，一条 `agent-guild demo` 即可在离线环境跑通 4-Agent 端到端闭环（含故意植入缺陷 → 巡检报 Gap → 评审 64 分打回返工 → 修复复评 96 分通过 → Gap 自动结单 → 夜间复盘更新记忆）。
-- **可插拔执行后端**：支持 **Claude Code CLI**、**Codex CLI**、**Gemini CLI**、**DeepSeek Harness (`dsh`)**、任意 **OpenAI 兼容 / Anthropic HTTP 接口**，以及自定义 Shell 脚本与内置 `mock` 仿真器。
-- **不死循环的返工状态机**：五维 100 分评审、P0/P1 一票否决；返工不硬卡固定轮数，靠三条硬停机条件收敛（达标通过 / 返工后分数未涨 / 需要人拍板或无可执行修改项）。
+- **可插拔执行后端**：支持 **Claude Code CLI**（已实测建文件与只读拦截）、**Codex CLI**（已校验命令与跳过信任目录检查）、**DeepSeek Harness (`dsh --profile headless`)**、任意 **OpenAI 兼容 / Anthropic HTTP 接口**、自定义 Shell 脚本与内置 `mock` 仿真器，另含实验性 **Gemini CLI** 适配器（未实测）。
+- **不死循环的返工状态机与真阻断门禁**：五维 100 分评审、P0/P1 一票否决；本轮 Scout 或 Judge 报出的 P0/P1 绝不会被自动结单，只有上一轮遗留且经 Judge 按 `GAP-XXXX` 编号明确验证关闭的缺口才会结单；Planner / Scout 角色运行失败直接终止为 `failed`，不会静默放行。
 - **永久编号缺口台账与门禁**：`GAP-XXXX.json` 一缺陷一文件、文件锁原子写、防软链接；发版/交付门禁在有未清零 P0/P1 或文件损坏时自动阻断（退出码 2/3）。
 - **有上限记忆与夜间复盘**：`MEMORY.md`（上限 250 行）+ `playbook.md`（上限 40 条）+ `CHANGELOG.md`；定时读取过去 24 小时工单与评分账本，只更新记忆不碰代码。
-- **内置本机 Web 控制台与 REST API**：仅监听 `127.0.0.1`，支持本机收件箱派单、GitHub Webhook（HMAC-SHA256 验签）、实时看板与一键解决 Gap。
+- **内置本机 Web 控制台与 REST API**：仅监听 `127.0.0.1`，支持本机收件箱派单、可选 `--repo` 自动建隔离 `git worktree`、GitHub Webhook（必须配置 `GUILD_GITHUB_WEBHOOK_SECRET` 验签，未配置时默认 403 拒绝）、实时看板与一键解决 Gap。
 
 ## 架构总览
 
@@ -87,15 +87,15 @@ agent-guild serve --workspace /tmp/guild-demo --port 8780 --require-token
 
 ## 接入真实模型与编程 Agent
 
-初始化你自己的工作区后，修改 `<workspace>/guild.json` 的 `role_overrides` 或各角色下的 `roles/<name>/role.json`（完整示例见 [examples/guild.example.json](examples/guild.example.json) 与 [docs/backends.md](docs/backends.md)）：
+初始化你自己的工作区后，修改 `<workspace>/guild.json` 的 `role_overrides` 或各角色下的 `roles/<name>/role.json`（完整示例与命令细节见 [examples/guild.example.json](examples/guild.example.json) 与 [docs/backends.md](docs/backends.md)）：
 
-- **Claude Code CLI**：`{"kind": "claude", "model": "claude-opus-4-1", "vendor": "anthropic"}`
-- **Codex CLI**：`{"kind": "codex", "model": "o4-mini", "vendor": "openai"}`
-- **Gemini CLI**：`{"kind": "gemini", "model": "gemini-2.5-pro", "vendor": "google"}`
+- **Claude Code CLI（已实测）**：`{"kind": "claude", "model": "", "vendor": "anthropic"}`（Builder 自动用 `--permission-mode acceptEdits`，只读角色自动用 `--permission-mode plan` + 禁用写入工具）
+- **Codex CLI（命令参数已核验，未连真实 Key）**：`{"kind": "codex", "model": "o4-mini", "vendor": "openai"}`（自动加 `--skip-git-repo-check` 并按角色设 `workspace-write` / `read-only`）
+- **DeepSeek Harness（无头入口已核验，未连真实 Key）**：`{"kind": "dsh", "model": ""}`（走 `dsh --profile headless --permission-mode ... --approval-policy never -`；另提供 `agent_guild.dsh_bridge` 适配独立 `dsh-superagent` 实例）
+- **Gemini CLI（实验性，未实测）**：`{"kind": "gemini", "model": "gemini-2.5-pro", "vendor": "google"}`（走 `gemini -m <model> -p <prompt>`，启用前请按本机版本核对）
 - **OpenAI 兼容接口（含 DeepSeek / OpenRouter / Ollama / vLLM）**：`{"kind": "openai", "model": "deepseek-chat", "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY"}`
 - **Anthropic HTTP 接口**：`{"kind": "anthropic", "model": "claude-sonnet-4-20250514", "api_key_env": "ANTHROPIC_API_KEY"}`
-- **DeepSeek Harness (`dsh`)**：`{"kind": "dsh", "model": "..."}`（另提供 `agent_guild.dsh_bridge` 适配独立 `dsh-superagent` 实例）
-- **任意自定义脚本**：`{"kind": "shell", "command": ["python3", "my_agent.py"]}`
+- **任意自定义脚本**：`{"kind": "shell", "command": ["python3", "my_agent.py"]}`（启动前自动经 `guard.check_command()` 过红线与只读检查）
 
 强烈建议给 `builder` 和 `judge` 配置**不同厂商**的模型，避免两边同时踩进同一个盲区；运行 `agent-guild doctor` 会检查当前是否满足异家评审。
 
@@ -105,25 +105,25 @@ agent-guild serve --workspace /tmp/guild-demo --port 8780 --require-token
 |---|---|
 | `agent-guild init --workspace .guild [--with-planner]` | 初始化工作区、内置角色与有上限记忆文件 |
 | `agent-guild roles list \| add <name>` | 查看或脚手架生成新的自定义角色 |
-| `agent-guild dispatch --title ... --request ... --run` | 派发并执行一张工单 |
+| `agent-guild dispatch --title ... --request ... [--repo /path/to/repo] --run` | 派发并执行工单；传 `--repo` 自动建独立 `git worktree` 分支 |
 | `agent-guild gaps list \| create \| resolve \| gate` | 管理永久编号缺口台账与零 P0/P1 门禁（退出码 0/2/3） |
 | `agent-guild gate check-command \| check-report` | 运行操作红线、密钥防泄露与发布前门禁检查 |
 | `agent-guild dream --workspace .guild` | 执行夜间复盘与记忆整理 |
-| `agent-guild serve --workspace .guild --port 8780` | 启动仅监听本机的 REST API 与 Web 看板 |
+| `agent-guild serve --workspace .guild --port 8780 [--require-token]` | 启动仅监听本机的 REST API 与 Web 看板（Webhook 需设 `GUILD_GITHUB_WEBHOOK_SECRET` 才启用） |
 | `agent-guild github-poll --repo owner/repo --bot-login ...` | 轮询 GitHub 评论并防机器人互相回复死循环 |
 | `agent-guild doctor --workspace .guild` | 一键体检：角色、异家配置、记忆上限、缺口门禁、7 天评分 |
 
 ## 安全边界说明
 
 请务必分清**护栏**与**内核级隔离**：
-- `scout` 等只读角色通过命令规则检查、`PATH` 拦截桩和 `git pre-push` 钩子防止误写误推，但它们仍运行在当前系统用户下；只要进程能直接调用绝对路径二进制，就不是内核级安全沙箱。
+- `scout` 等只读角色在启动自定义命令前会先过 `check_command()` 规则审计，并通过 `PATH` 拦截桩与 `git pre-push` 钩子防止误写误推，但进程仍运行在当前系统用户下；只要脚本直接调用绝对路径二进制，就不是内核级安全沙箱。
 - 需要严格安全隔离时，请为不同角色分配独立的 Linux 系统用户、只读挂载目录或容器运行。
-- `serve` 默认只绑定 `127.0.0.1`，不建议直接暴露到公网。
+- `serve` 默认只绑定 `127.0.0.1`；`/api/webhook/github` 在未设置环境变量 `GUILD_GITHUB_WEBHOOK_SECRET` 时默认返回 `403` 关闭。
 
 ## 实测范围与未测边界
 
-- **已在本机实测**：全套单元测试与端到端测试（`unittest` 覆盖缺口台账原子写/防软链/门禁、五维评审与四类停机条件、红线与只读沙箱、记忆上限与夜间复盘、Shell/OpenAI/Anthropic 模拟 HTTP 后端、4-Agent 端到端返工闭环、HTTP API/Bearer 鉴权/HMAC Webhook/看板、完整 CLI）；`keepalive.sh` 与 `safe_reload.sh` 语法检查。
-- **未连真实外部服务实测**：未在本次发布前用真实付费 API Key 驱动外部 Claude/Codex/Gemini CLI 或真实 GitHub 仓库轮询；首次接入真实后端前，建议先在测试仓库演练一次“故意引入缺陷 → 返工 → 停机”闭环。
+- **已在本机实测**：全套单元与端到端测试在 Python 3.10 / 3.11 / 3.12 全量通过（覆盖 Scout 报 P0 强制阻断通过、Planner/Scout 失败立即 `failed`、Judge 显式 `resolved_gaps` 结单、缺口台账原子写/防软链/门禁、五维评审与停机条件、红线与只读沙箱、工单自动 `git worktree`、CLI 命令构造、Shell/OpenAI/Anthropic 模拟 HTTP 后端、HTTP API/Bearer/未设密钥 Webhook 403 拒绝/HMAC 验签/看板、完整 CLI）；真实 Claude Code `2.1.354` 实测 Builder 写文件成功且只读模式拒绝写入并可读文件；真实 `codex 0.153.4` 与 `dsh 0.2.3-alpha.2` 验证命令入口与参数解析；`keepalive.sh` 与 `safe_reload.sh` 实测 `pip` 安装的 `agent-guild serve` 与 `python3 -m agent_guild serve` 两种启动方式的重启与校验。
+- **未实测边界**：`codex` 与 `dsh` 未连真实付费 API Key 跑完整建文件任务；`gemini` CLI 未在本机安装，标记为实验性未实测；未连真实 GitHub 仓库做轮询推拉；Mermaid 架构图校验过语法，未在浏览器可视化预览。
 
 ## 许可
 

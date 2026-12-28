@@ -21,7 +21,7 @@ READONLY_FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("git_write_op", re.compile(r"\bgit\s+(push|commit|merge|rebase|reset|cherry-pick|tag\s+-d)\b")),
     ("file_mutation", re.compile(r"\b(rm|mv|cp|chmod|chown|truncate|tee|dd|sed\s+-i|perl\s+-i)\b")),
     ("package_install", re.compile(r"\b(pip|npm|pnpm|yarn|apt|brew)\s+(install|uninstall|publish)\b")),
-    ("shell_redirect_write", re.compile(r"(^|[^0-9])>>?\s*[^&\s]")),
+    ("shell_redirect_write", re.compile(r"(^|[^0-9=-])>>?\s*[^=&\s'\"`]")),
 ]
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -63,8 +63,12 @@ def check_command(
             if pat.search(command):
                 violations.append({"rule": f"readonly:{name}", "message": f"Blocked for read-only role: {name}"})
     for token in extra_blocked or []:
-        if token and token in command:
-            violations.append({"rule": "role_blocked", "message": f"Blocked by role policy: {token}"})
+        tok = (token or "").strip()
+        if not tok:
+            continue
+        pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(tok)}(?![A-Za-z0-9_-])")
+        if pat.search(command):
+            violations.append({"rule": "role_blocked", "message": f"Blocked by role policy: {tok}"})
     return {"ok": len(violations) == 0, "violations": violations}
 
 

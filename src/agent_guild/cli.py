@@ -67,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
     p_disp.add_argument("--request", required=True)
     p_disp.add_argument("--actor", default="owner")
     p_disp.add_argument("--pipeline", default=None, help="Comma-separated role names overriding default pipeline")
+    p_disp.add_argument("--repo", default=None, help="Local git repository path; creates an isolated git worktree per ticket")
+    p_disp.add_argument("--base-ref", default="HEAD", help="Base git ref for --repo worktree (default: HEAD)")
     p_disp.add_argument("--run", action="store_true", help="Execute the ticket immediately")
     p_disp.add_argument("--simulate-defect-round1", action="store_true", help="Mock backend: inject round-1 defect to test rework")
 
@@ -203,7 +205,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "dispatch":
         engine = _load_engine(args.workspace)
         pipeline = [x.strip() for x in args.pipeline.split(",") if x.strip()] if args.pipeline else None
-        t = engine.dispatch_ticket(title=args.title, request=args.request, actor=args.actor, pipeline=pipeline)
+        repo_path = Path(args.repo).expanduser() if args.repo else None
+        t = engine.dispatch_ticket(
+            title=args.title,
+            request=args.request,
+            actor=args.actor,
+            pipeline=pipeline,
+            repo_dir=repo_path,
+            base_ref=args.base_ref,
+        )
         if args.run:
             res = engine.run_ticket(t.id, runtime_context={"simulate_defect_round1": args.simulate_defect_round1})
             _print_json(res)

@@ -38,6 +38,7 @@ class ReviewVerdict:
     summary: str = ""
     findings: list[Finding] = field(default_factory=list)
     must_fix: list[str] = field(default_factory=list)
+    resolved_gaps: list[str] = field(default_factory=list)
     needs_human_decision: bool = False
     checks_run: list[str] = field(default_factory=list)
     review_model: str = ""
@@ -88,6 +89,12 @@ class ReviewVerdict:
         if verdict not in ("pass", "rework"):
             verdict = "rework"
 
+        resolved_gaps = [
+            str(g).strip().upper()
+            for g in (raw.get("resolved_gaps") or [])
+            if str(g).strip().upper().startswith("GAP-")
+        ]
+
         return cls(
             dimensions=dims,
             total=computed_total,
@@ -95,6 +102,7 @@ class ReviewVerdict:
             summary=str(raw.get("summary", "")).strip(),
             findings=findings,
             must_fix=must_fix,
+            resolved_gaps=resolved_gaps,
             needs_human_decision=bool(raw.get("needs_human_decision", False)),
             checks_run=[str(c) for c in (raw.get("checks_run") or [])],
             review_model=review_model or str(raw.get("review_model", "")),
@@ -116,6 +124,7 @@ class ReviewVerdict:
             "summary": self.summary,
             "findings": [f.to_dict() for f in self.findings],
             "must_fix": self.must_fix,
+            "resolved_gaps": self.resolved_gaps,
             "needs_human_decision": self.needs_human_decision,
             "checks_run": self.checks_run,
             "review_model": self.review_model,

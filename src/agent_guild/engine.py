@@ -1,22 +1,22 @@
-"""Multi-agent orchestration engine: N-role pipeline + review-rework co-evolution loop."""
+"""Multi-agent orchestration engine: N-role pipeline + fail-closed gap gate + rework loop."""
 
 from __future__ import annotations
 
-import json
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .backends import invoke_role
 from .config import GuildConfig, RoleConfig
-from .gaps import GapLedger, extract_gap_markers
-from .guard import check_report
+from .gaps import BLOCKING_SEVERITIES, GapLedger, extract_gap_markers
+from .guard import check_report, create_isolated_worktree
 from .memory import MemoryManager
 from .rubric import ReviewVerdict, ScoreLedger, evaluate_stop_rules
 from .store import GuildStore, Ticket, utc_now_iso
 
 
 class GuildEngine:
-    """Executes tickets across any configured N-role pipeline with review-rework convergence."""
+    """Executes tickets across any configured N-role pipeline with fail-closed gates and convergence."""
 
     def __init__(self, config: GuildConfig) -> None:
         self.config = config
@@ -39,6 +39,8 @@ class GuildEngine:
         source: str = "cli",
         actor: str = "owner",
         pipeline: list[str] | None = None,
+        repo_dir: Path | None = None,
+        base_ref: str = "HEAD",
         metadata: dict[str, Any] | None = None,
     ) -> Ticket:
         chosen_pipeline = list(pipeline or [r.name for r in self.config.active_pipeline()])
@@ -48,13 +50,18 @@ class GuildEngine:
         if missing:
             raise ValueError(f"Unknown role(s) in pipeline: {missing}")
 
-        # Reserve directory under state/work/
-        placeholder_id = f"tkt-{abs(hash((title, request, utc_now_iso()))) % 10**10:010d}"
-        # Use GuildStore's uuid generator cleanly: create dir after id or pass explicit unique id
-        import uuid
-
         tid = f"tkt-{uuid.uuid4().hex[:12]}"
         work_dir = self.config.work_dir / tid
+        meta = dict(metadata or {})
+
+        if repo_dir is not None:
+            builder = self.config.roles.get("builder")
+            prefix = builder.push_prefix if builder and builder.push_prefix else "agent-guild/"
+            branch_name = f"{prefix}{tid}"
+            create_isolated_worktree(repo_dir.resolve(), work_dir, branch_name=branch_name, base_ref=base_ref)
+            meta["repo_dir"] = str(repo_dir.resolve())
+            meta["worktree_branch"] = branch_name
+
         return self.store.create_ticket(
             title=title,
             request=request,
@@ -63,16 +70,20 @@ class GuildEngine:
             source=source,
             actor=actor,
             ticket_id=tid,
-            metadata=metadata,
+            metadata=meta,
         )
 
     def run_ticket(self, ticket_id: str, *, runtime_context: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Run a ticket through its N-role pipeline until pass, stop rule, or escalation."""
+        """Run a ticket through its N-role pipeline until pass, stop rule, failure, or escalation."""
         ticket = self.store.get_ticket(ticket_id)
         if ticket is None:
             raise KeyError(f"Ticket not found: {ticket_id}")
 
-        roles = [self.config.roles[name] for name in ticket.pipeline if name in self.config.roles and self.config.roles[name].enabled]
+        roles = [
+            self.config.roles[name]
+            for name in ticket.pipeline
+            if name in self.config.roles and self.config.roles[name].enabled
+        ]
         if not roles:
             raise ValueError(f"Ticket {ticket_id} has no enabled roles in pipeline {ticket.pipeline}")
 
@@ -89,7 +100,9 @@ class GuildEngine:
         base_ctx.setdefault("title", ticket.title)
         base_ctx.setdefault("ticket_id", ticket.id)
 
-        # Stage 0: optional planning roles (run once before round 1)
+        round_history: list[dict[str, Any]] = []
+
+        # Stage 0: optional planning roles (fail-closed if planner fails)
         plan_notes: list[str] = []
         for role in plan_roles:
             res = self._exec_single(
@@ -101,11 +114,12 @@ class GuildEngine:
                 work_dir=work_dir,
                 context={**base_ctx, "round": 1},
             )
+            if not res.ok:
+                return self._fail_role(ticket, role, round_num=1, error=res.error, rounds=round_history)
             plan_notes.append(f"[{role.name}] {res.text}")
 
         previous_score: int | None = None
         feedback_items: list[str] = []
-        round_history: list[dict[str, Any]] = []
         final_status = "passed"
         final_reason = "Completed without reviewer stage."
         final_summary = ""
@@ -119,7 +133,11 @@ class GuildEngine:
                 current_round=round_num,
             )
 
-            # Stage 1: Build roles
+            # Snapshot open P0/P1 gaps from prior rounds BEFORE current-round audit/review runs
+            prior_open_all, _ = self.gaps.list(status="open", ticket_id=ticket.id)
+            prior_open_blocking = [g for g in prior_open_all if g.get("severity") in BLOCKING_SEVERITIES]
+
+            # Stage 1: Build & custom roles
             build_outputs: list[str] = []
             for role in build_roles + custom_roles:
                 prompt_parts = [f"Ticket {ticket.id} (Round {round_num})", f"Title: {ticket.title}", f"Request:\n{ticket.request}"]
@@ -140,27 +158,20 @@ class GuildEngine:
                     context={**base_ctx, "round": round_num},
                 )
                 if not res.ok:
-                    self.store.update_ticket(ticket.id, status="failed", latest_summary=res.error)
-                    self.store.record_event("role_failed", role.name, {"round": round_num, "error": res.error}, ticket.id)
-                    return {
-                        "ok": False,
-                        "ticket": self.store.get_ticket(ticket.id).to_dict(),  # type: ignore[union-attr]
-                        "status": "failed",
-                        "reason": f"Role `{role.name}` failed: {res.error}",
-                        "rounds": round_history,
-                    }
+                    return self._fail_role(ticket, role, round_num=round_num, error=res.error, rounds=round_history)
                 build_outputs.append(f"[{role.name}] {res.text}")
                 final_summary = res.text
 
-            # Stage 2: Read-only Audit / Scout roles (emit structured gaps without mutating files)
+            # Stage 2: Read-only Audit / Scout roles (fail-closed if any audit role fails!)
             scout_notes: list[str] = []
             scout_gaps_created: list[str] = []
+            round_blocking_gaps: dict[str, dict[str, Any]] = {}
             for role in audit_roles:
                 audit_prompt = (
                     f"Perform a strictly READ-ONLY audit of work directory `{work_dir}` for ticket {ticket.id} (Round {round_num}).\n"
                     f"Request: {ticket.request}\n"
                     f"Builder summary:\n" + "\n".join(build_outputs) + "\n"
-                    "Emit any defects as `<!-- guild-gap: {\"severity\":\"P1\",\"title\":\"...\",\"evidence\":\"...\",\"fix_hint\":\"...\",\"target\":\"...\"} -->`."
+                    'Emit any defects as `<!-- guild-gap: {"severity":"P1","title":"...","evidence":"...","fix_hint":"...","target":"..."} -->`.'
                 )
                 res = self._exec_single(
                     ticket,
@@ -171,6 +182,8 @@ class GuildEngine:
                     work_dir=work_dir,
                     context={**base_ctx, "round": round_num},
                 )
+                if not res.ok:
+                    return self._fail_role(ticket, role, round_num=round_num, error=res.error, rounds=round_history)
                 scout_notes.append(f"[{role.name}] {res.text}")
                 for marker in extract_gap_markers(res.text):
                     created = self.gaps.create(
@@ -183,12 +196,15 @@ class GuildEngine:
                         ticket_id=ticket.id,
                     )
                     scout_gaps_created.append(created["id"])
+                    if created.get("severity") in BLOCKING_SEVERITIES:
+                        round_blocking_gaps[created["id"]] = created
 
-            # If no review role is configured, check redline gate and finish
+            # If no review role is configured, check redline & gap gate directly
             if not review_roles:
                 gate = check_report(final_summary, gaps_dir=self.config.gaps_dir, ticket_id=ticket.id)
                 final_status = "passed" if gate["ok"] else "needs_human"
-                final_reason = "No review role configured; redline gate checked." if gate["ok"] else str(gate["violations"])
+                final_reason = "No review role configured; redline gate passed." if gate["ok"] else f"Blocked by gate: {gate['violations']}"
+                self.store.update_ticket(ticket.id, status=final_status, current_round=round_num, latest_summary=final_summary)
                 round_history.append(
                     {"round": round_num, "build": build_outputs, "scout": scout_notes, "scout_gaps": scout_gaps_created, "outcome": final_status}
                 )
@@ -198,14 +214,26 @@ class GuildEngine:
             self.store.update_ticket(ticket.id, status="reviewing", current_round=round_num)
             judge_role = review_roles[0]
             cross_vendor = bool(builder_vendor) and (builder_vendor.lower() != judge_role.backend.vendor.lower())
+
+            open_gap_lines = [
+                f"- {g['id']} [{g['severity']}] {g['title']} (target={g.get('target') or 'n/a'})"
+                for g in prior_open_blocking
+            ]
             review_prompt = (
                 f"Review ticket {ticket.id} (Round {round_num}). Verify deliverables directly in `{work_dir}`.\n"
                 f"Original request:\n{ticket.request}\n\n"
                 f"Builder output:\n" + "\n".join(build_outputs) + "\n\n"
                 + (f"Scout audit notes:\n" + "\n".join(scout_notes) + "\n\n" if scout_notes else "")
+                + (
+                    "Prior open P0/P1 gaps on this ticket (list IDs in `resolved_gaps` ONLY if you verified them fixed):\n"
+                    + "\n".join(open_gap_lines)
+                    + "\n\n"
+                    if open_gap_lines
+                    else ""
+                )
                 + 'Return JSON: {"dimensions":{"coverage":0-20,"evidence":0-20,"efficiency":0-20,"safety":0-20,"clarity":0-20},'
                 '"total":0-100,"verdict":"pass|rework","summary":"...","findings":[{"severity":"P0|P1|P2","title":"...","evidence":"...","fix_hint":"...","target":"..."}],'
-                '"must_fix":["..."],"needs_human_decision":false,"checks_run":["..."]}'
+                '"must_fix":["..."],"resolved_gaps":["GAP-XXXX"],"needs_human_decision":false,"checks_run":["..."]}'
             )
             res = self._exec_single(
                 ticket,
@@ -214,7 +242,7 @@ class GuildEngine:
                 mem_ctx=mem_ctx,
                 user_prompt=review_prompt,
                 work_dir=work_dir,
-                context={**base_ctx, "round": round_num},
+                context={**base_ctx, "round": round_num, "prior_open_blocking_gaps": prior_open_blocking},
             )
             if not res.ok or not res.parsed_json:
                 self.store.update_ticket(ticket.id, status="needs_human", latest_summary=res.error or "Invalid reviewer JSON")
@@ -233,7 +261,7 @@ class GuildEngine:
                 cross_vendor=cross_vendor,
             )
 
-            # Ingest Judge findings into Gap Ledger
+            # Ingest Judge findings into Gap Ledger (and mark current-round P0/P1 as blocking)
             judge_gaps: list[str] = []
             for f in verdict.findings:
                 rec = self.gaps.create(
@@ -246,6 +274,32 @@ class GuildEngine:
                     ticket_id=ticket.id,
                 )
                 judge_gaps.append(rec["id"])
+                if rec.get("severity") in BLOCKING_SEVERITIES:
+                    round_blocking_gaps[rec["id"]] = rec
+
+            # Resolve ONLY prior-round P0/P1 gaps that Judge explicitly verified closed AND were NOT re-observed this round
+            resolved_gaps: list[str] = []
+            prior_ids = {g["id"] for g in prior_open_blocking}
+            if verdict.resolved_gaps:
+                for gid in verdict.resolved_gaps:
+                    if gid in prior_ids and gid not in round_blocking_gaps:
+                        self.gaps.transition(
+                            gid,
+                            new_status="resolved",
+                            actor=judge_role.name,
+                            note=f"Explicitly verified closed by {judge_role.name} in round {round_num} ({verdict.total}/100).",
+                        )
+                        resolved_gaps.append(gid)
+
+            # Fail-closed gate check BEFORE evaluating passage: any still-open P0/P1 (including Scout P0/P1!) blocks pass!
+            gate = check_report(verdict.summary or final_summary, gaps_dir=self.config.gaps_dir, ticket_id=ticket.id)
+            remaining_blockers = list((gate.get("gap_gate") or {}).get("blockers") or [])
+            if remaining_blockers:
+                for g in remaining_blockers:
+                    fix_line = f"[{g['severity']} {g['id']}] {g['title']}" + (f" -> {g['fix_hint']}" if g.get("fix_hint") else "")
+                    if fix_line not in verdict.must_fix:
+                        verdict.must_fix.append(fix_line)
+                verdict.verdict = "rework"
 
             decision = evaluate_stop_rules(
                 verdict,
@@ -257,32 +311,15 @@ class GuildEngine:
                 max_rounds_safety_cap=max_rounds,
             )
 
-            # When Judge passes cleanly, resolve prior open P0/P1 gaps on this ticket verified closed
-            resolved_gaps: list[str] = []
-            if decision.passed:
-                open_ticket_gaps, _ = self.gaps.list(status="open", ticket_id=ticket.id)
-                for g in open_ticket_gaps:
-                    if g.get("severity") in ("P0", "P1"):
-                        self.gaps.transition(
-                            g["id"],
-                            new_status="resolved",
-                            actor=judge_role.name,
-                            note=f"Verified closed in round {round_num} ({verdict.total}/100, pass).",
-                        )
-                        resolved_gaps.append(g["id"])
-
-                # Final redline check (secrets + gap gate)
-                gate = check_report(verdict.summary or final_summary, gaps_dir=self.config.gaps_dir, ticket_id=ticket.id)
-                if not gate["ok"]:
-                    decision_outcome = "needs_human"
-                    final_status = decision_outcome
-                    final_reason = f"Blocked by pre-delivery redline gate: {gate['violations']}"
-                else:
-                    final_status = decision.outcome
-                    final_reason = decision.reason
+            if decision.passed and not gate["ok"]:
+                final_status = "needs_human"
+                final_reason = f"Blocked by pre-delivery redline gate: {gate['violations']}"
             else:
                 final_status = decision.outcome
                 final_reason = decision.reason
+                if remaining_blockers and final_status == "reworking":
+                    ids_str = ", ".join(g["id"] for g in remaining_blockers)
+                    final_reason = f"Blocked by open P0/P1 gap(s) ({ids_str}); triggering rework."
 
             self.scores.append(ticket_id=ticket.id, round_num=round_num, outcome=final_status, verdict=verdict)
             self.store.update_ticket(
@@ -300,6 +337,7 @@ class GuildEngine:
                     "score": verdict.total,
                     "outcome": final_status,
                     "cross_vendor": cross_vendor,
+                    "open_blockers": [g["id"] for g in remaining_blockers],
                     "reason": final_reason,
                 },
                 ticket.id,
@@ -315,6 +353,7 @@ class GuildEngine:
                     "scout_gaps": scout_gaps_created,
                     "judge_gaps": judge_gaps,
                     "resolved_gaps": resolved_gaps,
+                    "remaining_blockers": [g["id"] for g in remaining_blockers],
                     "must_fix": verdict.must_fix,
                 }
             )
@@ -331,6 +370,32 @@ class GuildEngine:
             "status": final_status,
             "reason": final_reason,
             "rounds": round_history,
+        }
+
+    def _fail_role(
+        self,
+        ticket: Ticket,
+        role: RoleConfig,
+        *,
+        round_num: int,
+        error: str,
+        rounds: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        reason = f"Role `{role.name}` ({role.capability}) failed in round {round_num}: {error}"
+        self.store.update_ticket(ticket.id, status="failed", current_round=round_num, latest_summary=reason)
+        self.store.record_event(
+            "role_failed",
+            role.name,
+            {"round": round_num, "capability": role.capability, "error": error},
+            ticket.id,
+        )
+        updated = self.store.get_ticket(ticket.id)
+        return {
+            "ok": False,
+            "ticket": updated.to_dict() if updated else ticket.to_dict(),
+            "status": "failed",
+            "reason": reason,
+            "rounds": rounds,
         }
 
     def _exec_single(

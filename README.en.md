@@ -9,11 +9,11 @@
 Unlike brittle two-bot chat loops or vendor-locked prototypes, Agent Guild scales cleanly to **N specialized agents**:
 - **Built-in roles**: `builder` (executes & fixes, never self-reviews or self-merges), `judge` (independent cross-vendor reviewer with 5-dimension 100-pt rubric & P0/P1 hard veto), `scout` (read-only patrol/auditor emitting structured gaps), and `planner` (optional upfront decomposition).
 - **Extensible to N roles**: scaffold `security`, `docs`, `qa`, or any custom role in one command (`agent-guild roles add <name>`).
-- **Pluggable backends**: Claude Code CLI, OpenAI Codex CLI, Gemini CLI, DeepSeek Harness (`dsh`), OpenAI-compatible HTTP APIs (DeepSeek, OpenRouter, Ollama, vLLM), Anthropic HTTP API, arbitrary shell commands, and a deterministic offline `mock` backend.
-- **Anti-loop rework state machine**: unbounded rework rounds governed by 3 hard stop conditions — pass (`>=85` with zero P0/P1, or P2-only `>=80` with critical dims `>=15`), score fails to improve (`score <= previous_score`), or human decision / empty fix list.
+- **Pluggable backends**: Claude Code CLI (live-verified file creation & read-only enforcement), OpenAI Codex CLI (CLI flags verified, not tested with live key), DeepSeek Harness (`dsh --profile headless`, entry verified, not tested with live key), OpenAI-compatible & Anthropic HTTP APIs, arbitrary shell commands (pre-audited by `guard.check_command()`), experimental Gemini CLI adapter (untested), and a deterministic offline `mock` backend.
+- **Fail-closed gates & anti-loop rework**: current-round P0/P1 findings from Scout or Judge block passage unconditionally; prior P0/P1 gaps are closed only when Judge explicitly lists their `GAP-XXXX` IDs in `resolved_gaps`; Planner or Scout failures immediately mark the ticket `failed`.
 - **Permanent-ID Gap Ledger**: one JSON file per gap (`GAP-XXXX.json`), `flock` locking, atomic `0600` writes, symlink hazard refusal, and a fail-closed release gate (exit `0` pass / `2` blocked / `3` corrupt).
 - **Bounded Memory & Nightly Dreaming**: hard-capped `MEMORY.md` (250 lines) + `playbook.md` (40 rules) + `CHANGELOG.md`, updated from factual 24h ticket/score/gap digests without touching code.
-- **Built-in Loopback Web Console & REST API**: local inbox dispatch, GitHub HMAC-SHA256 webhook, live dashboard, and one-click gap resolution.
+- **Built-in Loopback Web Console & REST API**: local inbox dispatch (with `--repo` / `repo_dir` isolated git worktree creation), fail-closed GitHub HMAC-SHA256 webhook (disabled with `403` unless `GUILD_GITHUB_WEBHOOK_SECRET` is set), live dashboard, and one-click gap resolution.
 
 ## 30-Second Quick Start
 
