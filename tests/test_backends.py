@@ -10,7 +10,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from agent_guild.backends import invoke_role
+from agent_guild.backends import build_cli_command, invoke_role
 from agent_guild.config import BackendConfig, RoleConfig, init_workspace
 from agent_guild.dsh_bridge import process_verdict_file
 from agent_guild.engine import GuildEngine
@@ -65,6 +65,77 @@ class BackendsAndIntegrationsTests(unittest.TestCase):
             )
             self.assertTrue(res.ok)
             self.assertTrue(res.text.startswith("1 "))
+
+    def test_cli_command_builders_and_redline_guard_in_shell(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp) / "work"
+            # Claude: acceptEdits for builder, plan + disallowedTools for readonly
+            c_build, c_in = build_cli_command(
+                RoleConfig(name="builder", title="B", capability="build", readonly=False, backend=BackendConfig(kind="claude", model="sonnet")),
+                work_dir=wd,
+                full_prompt="hi",
+            )
+            self.assertIn("acceptEdits", c_build)
+            self.assertIn("--model", c_build)
+            self.assertEqual(c_in, "hi")
+
+            c_ro, _ = build_cli_command(
+                RoleConfig(name="scout", title="S", capability="audit", readonly=True, backend=BackendConfig(kind="claude", model="")),
+                work_dir=wd,
+                full_prompt="hi",
+            )
+            self.assertIn("plan", c_ro)
+            self.assertIn("--disallowedTools", c_ro)
+            self.assertNotIn("--model", c_ro)
+
+            # Codex: --skip-git-repo-check + sandbox by role
+            x_build, _ = build_cli_command(
+                RoleConfig(name="builder", title="B", capability="build", readonly=False, backend=BackendConfig(kind="codex", model="o4-mini")),
+                work_dir=wd,
+                full_prompt="hi",
+            )
+            self.assertIn("--skip-git-repo-check", x_build)
+            self.assertIn("workspace-write", x_build)
+            self.assertEqual(x_build[-1], "-")
+
+            x_ro, _ = build_cli_command(
+                RoleConfig(name="scout", title="S", capability="audit", readonly=True, backend=BackendConfig(kind="codex", model="")),
+                work_dir=wd,
+                full_prompt="hi",
+            )
+            self.assertIn("read-only", x_ro)
+
+            # DSH: headless profile with permission-mode + approval-policy never
+            d_build, _ = build_cli_command(
+                RoleConfig(name="builder", title="B", capability="build", readonly=False, backend=BackendConfig(kind="dsh", model="")),
+                work_dir=wd,
+                full_prompt="hi",
+            )
+            self.assertEqual(d_build[:3], ["dsh", "--profile", "headless"])
+            self.assertIn("workspace-write", d_build)
+            self.assertIn("never", d_build)
+
+            # Gemini: passes prompt argument after -p
+            g_cmd, g_in = build_cli_command(
+                RoleConfig(name="builder", title="B", capability="build", readonly=False, backend=BackendConfig(kind="gemini", model="gemini-2.5-pro")),
+                work_dir=wd,
+                full_prompt="hello",
+            )
+            self.assertEqual(g_cmd[-2:], ["-p", "hello"])
+            self.assertIsNone(g_in)
+
+            # Shell command refused by guard.check_command when readonly tries git push
+            bad_scout = RoleConfig(
+                name="scout",
+                title="S",
+                capability="audit",
+                readonly=True,
+                backend=BackendConfig(kind="shell", model="sh", command=["git", "push", "origin", "main"]),
+            )
+            res = invoke_role(bad_scout, system_prompt="s", user_prompt="u", work_dir=wd, sandbox_root=Path(tmp) / "sb")
+            self.assertFalse(res.ok)
+            self.assertEqual(res.exit_code, 126)
+            self.assertIn("refused by redline guard", res.error)
 
     def test_openai_and_anthropic_http_backends(self) -> None:
         srv = HTTPServer(("127.0.0.1", 0), _StubLLMHandler)

@@ -108,6 +108,26 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(st, 201)
         self.assertTrue(json.loads(body)["accepted"])
 
+    def test_github_webhook_fails_closed_when_secret_unset(self) -> None:
+        srv2 = create_server(self.cfg, host="127.0.0.1", port=0, auth_token=self.token, webhook_secret=None)
+        base2 = f"http://127.0.0.1:{srv2.server_address[1]}"
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            payload = json.dumps({"sender": {"login": "octocat"}, "issue": {"title": "Fix"}, "comment": {"body": "Do"}}).encode("utf-8")
+            req = urllib.request.Request(
+                base2 + "/api/webhook/github",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,6 +56,25 @@ class GapLedgerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(res["pass"])
 
+    def test_cross_ticket_dedupe_associates_and_blocks_all_affected_tickets(self) -> None:
+        g_a = self.ledger.create(severity="P0", title="Auth bypass", target="auth.py", ticket_id="tkt-A", source="scout")
+        self.assertEqual(g_a["ticket_ids"], ["tkt-A"])
+
+        # Same P0 recurring on ticket B dedupes into the same GAP ID, while associating ticket B too
+        g_b = self.ledger.create(severity="P0", title="Auth bypass", target="auth.py", ticket_id="tkt-B", source="scout")
+        self.assertEqual(g_b["id"], g_a["id"])
+        self.assertEqual(g_b["ticket_ids"], ["tkt-A", "tkt-B"])
+
+        code_a, res_a = self.ledger.gate(ticket_id="tkt-A")
+        code_b, res_b = self.ledger.gate(ticket_id="tkt-B")
+        code_c, res_c = self.ledger.gate(ticket_id="tkt-C")
+        self.assertEqual(code_a, 2)
+        self.assertEqual(res_a["open_p0"], 1)
+        self.assertEqual(code_b, 2)
+        self.assertEqual(res_b["open_p0"], 1)
+        self.assertEqual(code_c, 0)
+        self.assertTrue(res_c["pass"])
+
     def test_gate_fail_closed_on_corrupt_and_symlink(self) -> None:
         self.ledger.create(severity="P2", title="Valid gap")
         (self.gaps_dir / "GAP-0099.json").write_text("{corrupt json", encoding="utf-8")

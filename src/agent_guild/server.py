@@ -184,18 +184,23 @@ def create_server(
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/")
 
-            # GitHub webhook uses HMAC signature instead of Bearer auth
+            # GitHub webhook fails closed unless GUILD_GITHUB_WEBHOOK_SECRET is configured and HMAC-SHA256 matches
             if path == "/api/webhook/github":
+                if not webhook_secret:
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "webhook disabled: set GUILD_GITHUB_WEBHOOK_SECRET before enabling /api/webhook/github"},
+                    )
+                    return
                 try:
                     raw = self._read_body()
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
-                if webhook_secret:
-                    sig = self.headers.get("X-Hub-Signature-256", "")
-                    if not verify_github_signature(webhook_secret, raw, sig):
-                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid signature"})
-                        return
+                sig = self.headers.get("X-Hub-Signature-256", "")
+                if not verify_github_signature(webhook_secret, raw, sig):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid signature"})
+                    return
                 try:
                     event = json.loads(raw.decode("utf-8"))
                 except json.JSONDecodeError:
@@ -230,12 +235,14 @@ def create_server(
                 if engine.config.allowed_actors and actor not in engine.config.allowed_actors:
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": f"actor {actor!r} not in allowlist"})
                     return
+                repo_raw = body.get("repo_dir")
                 t = engine.dispatch_ticket(
                     title=title,
                     request=request,
                     source=str(body.get("source", "inbox")),
                     actor=actor,
                     pipeline=body.get("pipeline"),
+                    repo_dir=Path(repo_raw).expanduser() if repo_raw else None,
                     metadata=body.get("metadata"),
                 )
                 if body.get("run_now"):

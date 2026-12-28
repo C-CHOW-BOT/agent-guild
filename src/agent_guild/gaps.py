@@ -51,6 +51,21 @@ def _dedupe_key(title: str, target: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
+def _record_ticket_ids(item: dict[str, Any]) -> list[str]:
+    """Return all unique non-empty ticket IDs associated with a gap record (backward-compatible)."""
+    ids: list[str] = []
+    raw_list = item.get("ticket_ids")
+    if isinstance(raw_list, list):
+        for tid in raw_list:
+            s = str(tid or "").strip()
+            if s and s not in ids:
+                ids.append(s)
+    primary = str(item.get("ticket_id") or "").strip()
+    if primary and primary not in ids:
+        ids.insert(0, primary)
+    return ids
+
+
 def extract_gap_markers(text: str, *, max_items: int = 10) -> list[dict[str, Any]]:
     """Parse `<!-- guild-gap: {...} -->` annotations emitted by read-only Scout agents."""
     parsed: list[dict[str, Any]] = []
@@ -213,19 +228,29 @@ class GapLedger:
                     item["occurrences"] = int(item.get("occurrences", 1)) + 1
                     item["updated_at"] = now
                     item["last_seen_at"] = now
+                    # Preserve multi-ticket association so cross-ticket recurrences still block every affected ticket
+                    tids = _record_ticket_ids(item)
+                    clean_tid = ticket_id.strip()
+                    if clean_tid and clean_tid not in tids:
+                        tids.append(clean_tid)
+                    item["ticket_ids"] = tids
+                    if clean_tid and not item.get("ticket_id"):
+                        item["ticket_id"] = clean_tid
                     # Escalate severity if newly reported higher severity
                     if VALID_SEVERITIES.index(sev) < VALID_SEVERITIES.index(item["severity"]):
                         item["severity"] = sev
                     if evidence and evidence not in item.get("evidence", ""):
                         item["evidence"] = (item.get("evidence", "") + "\n" + evidence).strip()
+                    note = f"severity={sev}" + (f" ticket={clean_tid}" if clean_tid else "")
                     item.setdefault("history", []).append(
-                        {"at": now, "action": "bumped", "actor": source, "note": f"severity={sev}"}
+                        {"at": now, "action": "bumped", "actor": source, "note": note}
                     )
                     self._atomic_write_json(self.gaps_dir / f"{item['id']}.json", item)
                     return item
 
             num = self._next_number()
             gap_id = f"GAP-{num:04d}"
+            clean_tid = ticket_id.strip()
             record = {
                 "schema_version": 1,
                 "id": gap_id,
@@ -237,7 +262,8 @@ class GapLedger:
                 "fix_hint": fix_hint.strip(),
                 "target": target.strip(),
                 "source": source,
-                "ticket_id": ticket_id,
+                "ticket_id": clean_tid,
+                "ticket_ids": [clean_tid] if clean_tid else [],
                 "dedupe_key": dkey,
                 "occurrences": 1,
                 "created_at": now,
@@ -309,7 +335,7 @@ class GapLedger:
                 continue
             if severity and item.get("severity") != severity.upper():
                 continue
-            if ticket_id and item.get("ticket_id") != ticket_id:
+            if ticket_id and ticket_id not in _record_ticket_ids(item):
                 continue
             out.append(item)
         return out, corrupt

@@ -25,11 +25,22 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(check_command("systemctl restart agent-guild")["ok"])
         self.assertTrue(check_command("pytest -q")["ok"])
 
-        # Read-only role blocks writes
+        # Read-only role blocks writes (including quoted redirect targets) while allowing `-->` comment closings
         self.assertFalse(check_command("git commit -m test", readonly=True)["ok"])
         self.assertFalse(check_command("rm foo.txt", readonly=True)["ok"])
         self.assertFalse(check_command("echo hi > out.txt", readonly=True)["ok"])
+        self.assertFalse(check_command('echo hi > "out.txt"', readonly=True)["ok"])
+        self.assertFalse(check_command("echo hi > 'out.txt'", readonly=True)["ok"])
+        self.assertFalse(check_command('echo hi >> "out.txt"', readonly=True)["ok"])
+        self.assertFalse(check_command("cmd -- > out.txt", readonly=True)["ok"])
         self.assertTrue(check_command("git status --short", readonly=True)["ok"])
+        self.assertTrue(check_command("git status 2>&1", readonly=True)["ok"])
+        self.assertTrue(
+            check_command(
+                'python3 -c \'print("<!-- guild-gap: {\\"severity\\":\\"P0\\"} -->")\'',
+                readonly=True,
+            )["ok"]
+        )
 
     def test_secret_scanner_and_report_gate(self) -> None:
         leaked = "Token: ghp_" + "A" * 30

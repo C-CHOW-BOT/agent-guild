@@ -1,16 +1,18 @@
 # Configuring Execution Backends
 
-Each role specifies its own `backend` block in `roles/<name>/role.json` (or via `role_overrides` in `guild.json`), making cross-vendor review trivial.
+Each role specifies its own `backend` block in `roles/<name>/role.json` (or via `role_overrides` in `guild.json`), making cross-vendor review straightforward.
 
 ## CLI Backends (Coding Agents)
 
-| `kind` | Default command | Notes |
-|---|---|---|
-| `claude` | `["claude", "-p", "--model", "<model>"]` | Requires Claude Code CLI signed in |
-| `codex` | `["codex", "exec", "--model", "<model>", "-"]` | Requires OpenAI Codex CLI signed in |
-| `gemini` | `["gemini", "-m", "<model>", "-p"]` | Requires Gemini CLI signed in |
-| `dsh` | `["dsh", "run", "--model", "<model>"]` | Requires DeepSeek Harness CLI |
-| `shell` | Custom `command: [...]` | Prompt sent via `stdin`, output read from `stdout` |
+Default commands adapt automatically to `role.readonly` (writable workspace for Builders, read-only permissions for Scout / Judge / Planner). Omit `model` (or set `"default"`) to use each CLI's signed-in default model.
+
+| `kind` | Builder (`readonly: false`) | Read-Only (`readonly: true`) | Verification Status |
+|---|---|---|---|
+| `claude` | `claude -p --no-session-persistence --permission-mode acceptEdits [--model <m>]` (stdin) | `claude -p --no-session-persistence --permission-mode plan --disallowedTools Edit Write NotebookEdit [--model <m>]` (stdin) | **Live verified** on Claude Code `2.1.354` (Builder created files; read-only refused writes and read files) |
+| `codex` | `codex exec --skip-git-repo-check -s workspace-write -C <work_dir> [-m <m>] -` (stdin) | `codex exec --skip-git-repo-check -s read-only -C <work_dir> [-m <m>] -` (stdin) | CLI args & trusted-dir bypass verified on `codex-cli 0.153.4`; not live-tested with an OpenAI API key |
+| `dsh` | `dsh --profile headless --permission-mode workspace-write --approval-policy never -` (stdin) | `dsh --profile headless --permission-mode read-only --approval-policy never -` (stdin) | Headless entry verified on `dsh 0.2.3-alpha.2` (custom profile via `extra.profile`); not live-tested with a DeepSeek API key |
+| `gemini` | `gemini [-m <m>] -p <prompt>` | `gemini [-m <m>] -p <prompt>` | **Experimental (untested against live CLI)** — verify on your local Gemini CLI version before production use |
+| `shell` | Custom `command: [...]` (stdin) | Custom `command: [...]` (stdin) | **Verified**; command string is pre-audited by `guard.check_command()` before spawning |
 
 ## Direct HTTP Backends (Zero SDK Dependencies)
 
