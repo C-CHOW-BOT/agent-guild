@@ -46,7 +46,8 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _dedupe_key(title: str, target: str) -> str:
-    norm = f"{target.strip().lower()}::{re.sub(r'\\s+', ' ', title.strip().lower())}"
+    clean_title = re.sub(r"\s+", " ", title.strip().lower())
+    norm = f"{target.strip().lower()}::{clean_title}"
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 

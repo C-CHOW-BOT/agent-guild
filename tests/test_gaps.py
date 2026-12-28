@@ -24,8 +24,8 @@ class GapLedgerTests(unittest.TestCase):
         self.assertEqual(g1["id"], "GAP-0001")
         self.assertEqual(g1["occurrences"], 1)
 
-        # Same title + target bumps occurrences and escalates P2 -> P1
-        g1_again = self.ledger.create(severity="P1", title="Missing timeout", target="client.py", source="judge")
+        # Same title (even with extra whitespace) + target bumps occurrences and escalates P2 -> P1
+        g1_again = self.ledger.create(severity="P1", title="Missing   timeout", target="client.py", source="judge")
         self.assertEqual(g1_again["id"], "GAP-0001")
         self.assertEqual(g1_again["occurrences"], 2)
         self.assertEqual(g1_again["severity"], "P1")
