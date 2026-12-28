@@ -199,11 +199,18 @@ class GuildEngine:
                     if created.get("severity") in BLOCKING_SEVERITIES:
                         round_blocking_gaps[created["id"]] = created
 
-            # If no review role is configured, check redline & gap gate directly
+            # If no review role is configured, check redline & gap gate directly (including round_blocking_gaps)
             if not review_roles:
                 gate = check_report(final_summary, gaps_dir=self.config.gaps_dir, ticket_id=ticket.id)
-                final_status = "passed" if gate["ok"] else "needs_human"
-                final_reason = "No review role configured; redline gate passed." if gate["ok"] else f"Blocked by gate: {gate['violations']}"
+                gate_ok = gate["ok"] and not round_blocking_gaps
+                final_status = "passed" if gate_ok else "needs_human"
+                if gate_ok:
+                    final_reason = "No review role configured; redline gate passed."
+                elif not gate["ok"]:
+                    final_reason = f"Blocked by gate: {gate['violations']}"
+                else:
+                    ids_str = ", ".join(sorted(round_blocking_gaps))
+                    final_reason = f"Blocked by open P0/P1 gap(s) ({ids_str})."
                 self.store.update_ticket(ticket.id, status=final_status, current_round=round_num, latest_summary=final_summary)
                 round_history.append(
                     {"round": round_num, "build": build_outputs, "scout": scout_notes, "scout_gaps": scout_gaps_created, "outcome": final_status}
@@ -291,9 +298,14 @@ class GuildEngine:
                         )
                         resolved_gaps.append(gid)
 
-            # Fail-closed gate check BEFORE evaluating passage: any still-open P0/P1 (including Scout P0/P1!) blocks pass!
+            # Fail-closed gate check BEFORE evaluating passage: any still-open P0/P1 (including Scout P0/P1 or cross-ticket deduped blockers!) blocks pass!
             gate = check_report(verdict.summary or final_summary, gaps_dir=self.config.gaps_dir, ticket_id=ticket.id)
-            remaining_blockers = list((gate.get("gap_gate") or {}).get("blockers") or [])
+            blockers_by_id: dict[str, dict[str, Any]] = {
+                g["id"]: g for g in ((gate.get("gap_gate") or {}).get("blockers") or []) if g.get("id")
+            }
+            for gid, g in round_blocking_gaps.items():
+                blockers_by_id.setdefault(gid, g)
+            remaining_blockers = list(blockers_by_id.values())
             if remaining_blockers:
                 for g in remaining_blockers:
                     fix_line = f"[{g['severity']} {g['id']}] {g['title']}" + (f" -> {g['fix_hint']}" if g.get("fix_hint") else "")
@@ -311,9 +323,13 @@ class GuildEngine:
                 max_rounds_safety_cap=max_rounds,
             )
 
-            if decision.passed and not gate["ok"]:
+            if decision.passed and (not gate["ok"] or remaining_blockers):
                 final_status = "needs_human"
-                final_reason = f"Blocked by pre-delivery redline gate: {gate['violations']}"
+                if not gate["ok"]:
+                    final_reason = f"Blocked by pre-delivery redline gate: {gate['violations']}"
+                else:
+                    ids_str = ", ".join(g["id"] for g in remaining_blockers)
+                    final_reason = f"Blocked by open P0/P1 gap(s) ({ids_str})."
             else:
                 final_status = decision.outcome
                 final_reason = decision.reason

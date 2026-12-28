@@ -105,6 +105,17 @@ class EngineE2ETests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(gate["open_p0"], 1)
 
+            # Re-dispatching a second ticket B that hits the SAME deduped P0 must STILL be blocked (never pass!)
+            t_b = engine.dispatch_ticket(title="Scout P0 repeat ticket B", request="Ship verified feature again.")
+            res_b = engine.run_ticket(t_b.id)
+            self.assertFalse(res_b["ok"])
+            self.assertNotEqual(res_b["status"], "passed")
+            code_b, gate_b = engine.gaps.gate(ticket_id=t_b.id)
+            self.assertEqual(code_b, 2)
+            self.assertEqual(gate_b["open_p0"], 1)
+            self.assertIn(t.id, gate_b["blockers"][0]["ticket_ids"])
+            self.assertIn(t_b.id, gate_b["blockers"][0]["ticket_ids"])
+
     def test_prior_p1_remains_open_if_judge_omits_resolved_gaps(self) -> None:
         """Prior-round P1 gap must NOT be auto-closed unless Judge explicitly lists its ID in resolved_gaps."""
         with tempfile.TemporaryDirectory() as tmp:

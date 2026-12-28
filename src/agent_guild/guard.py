@@ -21,7 +21,7 @@ READONLY_FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("git_write_op", re.compile(r"\bgit\s+(push|commit|merge|rebase|reset|cherry-pick|tag\s+-d)\b")),
     ("file_mutation", re.compile(r"\b(rm|mv|cp|chmod|chown|truncate|tee|dd|sed\s+-i|perl\s+-i)\b")),
     ("package_install", re.compile(r"\b(pip|npm|pnpm|yarn|apt|brew)\s+(install|uninstall|publish)\b")),
-    ("shell_redirect_write", re.compile(r"(^|[^0-9=-])>>?\s*[^=&\s'\"`]")),
+    ("shell_redirect_write", re.compile(r"(?<![0-9])(?<!--)>>?\s*[^&\s]")),
 ]
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
